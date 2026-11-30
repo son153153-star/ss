@@ -12,8 +12,8 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -22,14 +22,23 @@ import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var etApiKey: EditText
+    private lateinit var etApiKeys: EditText
+    private lateinit var tvKeyCount: TextView
     private lateinit var spinnerLang: Spinner
     private lateinit var spinnerModel: Spinner
     private lateinit var cbInternalAudio: CheckBox
     private lateinit var cbShowOrig: CheckBox
     private lateinit var seekFontSize: SeekBar
     private lateinit var tvFontSizeVal: TextView
+    private lateinit var seekBgOpacity: SeekBar
+    private lateinit var tvBgOpacityVal: TextView
+    private lateinit var previewBox: LinearLayout
+    private lateinit var previewOrig: TextView
+    private lateinit var previewKo: TextView
     private lateinit var etPrompt: EditText
+
+    private var selectedTextColor: Int = Color.WHITE
+    private var selectedOrigColor: Int = Color.rgb(103, 232, 249)
 
     private val languages = listOf(
         "영어 (en-US)" to "en-US",
@@ -42,6 +51,20 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val models = listOf("gemini-3.8-flash", "gemini-3.5-flash-lite")
+
+    private val textColorPalette = listOf(
+        "흰색" to Color.WHITE,
+        "노랑" to Color.rgb(254, 240, 138),
+        "민트" to Color.rgb(110, 231, 183),
+        "하늘" to Color.rgb(125, 211, 252),
+        "분홍" to Color.rgb(249, 168, 212)
+    )
+
+    private val origColorPalette = listOf(
+        "하늘" to Color.rgb(103, 232, 249),
+        "연회색" to Color.rgb(203, 213, 225),
+        "연노랑" to Color.rgb(253, 230, 138)
+    )
 
     private val promptStream = "당신은 실시간 영상·방송의 한국어 자막 전문 번역가입니다.\n" +
         "1. '당신/그/그녀', '~하는 중이다', 어색한 수동태 직역을 버리고 자연스러운 한국어 구어체(해요체)로 짧게 의역하세요.\n" +
@@ -68,53 +91,131 @@ class MainActivity : AppCompatActivity() {
 
     private fun cardBg(): GradientDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = 36f
+        cornerRadius = 32f
         setColor(Color.rgb(17, 24, 39))
         setStroke(2, Color.rgb(30, 41, 59))
+    }
+
+    private fun parseKeys(raw: String): ArrayList<String> {
+        val list = raw.split("\n", ",", " ")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        return ArrayList(list)
+    }
+
+    private fun updatePreview() {
+        val fontSp = (14 + seekFontSize.progress).toFloat()
+        val opacityPct = seekBgOpacity.progress
+        val alpha = ((opacityPct / 100f) * 255).toInt()
+
+        tvFontSizeVal.text = "자막 글씨 크기: ${fontSp.toInt()}sp"
+        tvBgOpacityVal.text = "배경 투명도: ${opacityPct}% (0% = 완전 투명)"
+
+        previewBox.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 28f
+            setColor(Color.argb(alpha, 10, 14, 26))
+            setStroke(2, Color.argb(if (alpha == 0) 60 else 120, 52, 211, 153))
+        }
+        previewOrig.visibility = if (cbShowOrig.isChecked) View.VISIBLE else View.GONE
+        previewOrig.textSize = (fontSp * 0.65f).coerceAtLeast(11f)
+        previewOrig.setTextColor(selectedOrigColor)
+
+        previewKo.textSize = fontSp
+        previewKo.setTextColor(selectedTextColor)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val prefs = getSharedPreferences("hanmadi_prefs", Context.MODE_PRIVATE)
+        selectedTextColor = prefs.getInt("textColor", Color.WHITE)
+        selectedOrigColor = prefs.getInt("origColor", Color.rgb(103, 232, 249))
+        val savedFont = prefs.getInt("fontSize", 20)
+        val savedOpacity = prefs.getInt("bgOpacityPct", 78)
+        val savedKeys = prefs.getString("apiKeys", prefs.getString("apiKey", "")) ?: ""
+
         val scroll = ScrollView(this).apply { setBackgroundColor(Color.rgb(8, 12, 22)) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(44, 56, 44, 72)
+            setPadding(40, 52, 40, 72)
         }
 
         val title = TextView(this).apply {
             text = "한마디 실시간 구어체 자막"
-            textSize = 23f
+            textSize = 22f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
         }
         val subtitle = TextView(this).apply {
-            text = "Mimi 없이 내 폰 내부 소리·마이크를 잡아 다른 앱 위에 구어체 자막을 띄웁니다."
-            textSize = 13f
+            text = "멀티 API 키 자동 전환 + 배경 투명도·글씨 크기·색상 실시간 설정"
+            textSize = 12.5f
             setTextColor(Color.rgb(148, 163, 184))
-            setPadding(0, 8, 0, 32)
+            setPadding(0, 6, 0, 24)
         }
         root.addView(title)
         root.addView(subtitle)
 
-        // Card 1: API Key & Language
+        // Live Style Preview Box
+        val previewFrame = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 24, 24, 24)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 30f
+                setColor(Color.rgb(30, 41, 59))
+            }
+        }
+        previewBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 18, 28, 22)
+        }
+        previewOrig = TextView(this).apply {
+            text = "Wait, hold on, I didn't mean it like that!"
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
+        }
+        previewKo = TextView(this).apply {
+            text = "잠깐만요, 전혀 그런 뜻으로 한 말이 아니에요!"
+            setTypeface(typeface, Typeface.BOLD)
+            setShadowLayer(6f, 0f, 2f, Color.BLACK)
+        }
+        previewBox.addView(previewOrig)
+        previewBox.addView(previewKo)
+        previewFrame.addView(previewBox)
+        root.addView(previewFrame)
+
+        // Card 1: Multi API Keys (Auto Failover)
         val card1 = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg()
-            setPadding(36, 32, 36, 32)
+            setPadding(32, 26, 32, 26)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 24 }
         }
-        card1.addView(sectionLabel("1. Google Gemini API 키"))
-        etApiKey = EditText(this).apply {
-            hint = "AIza... 로 시작하는 Gemini API 키 붙여넣기"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.getString("apiKey", ""))
+        card1.addView(sectionLabel("1. Gemini API 키 여러 개 등록 (한도 초과 시 자동 전환)"))
+        tvKeyCount = TextView(this).apply {
+            text = "줄바꿈으로 여러 개 입력 가능 · 현재 ${parseKeys(savedKeys).size}개 입력됨"
+            textSize = 11.5f
+            setTextColor(Color.rgb(148, 163, 184))
+            setPadding(0, 0, 0, 8)
+        }
+        card1.addView(tvKeyCount)
+
+        etApiKeys = EditText(this).apply {
+            hint = "한 줄에 API 키 1개씩 붙여넣기\nAIzaSy... (1번 키)\nAIzaSy... (2번 키 - 1번 소진 시 자동 전환)"
+            setText(savedKeys)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.rgb(100, 116, 139))
+            textSize = 12f
+            minLines = 3
+            maxLines = 6
         }
-        card1.addView(etApiKey)
+        card1.addView(etApiKeys)
 
-        card1.addView(sectionLabel("2. 영상 출발 언어 고정 (자동 감지 오류 방지)"))
+        card1.addView(sectionLabel("2. 영상 출발 언어 고정 & 번역 모델"))
         spinnerLang = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
@@ -122,9 +223,6 @@ class MainActivity : AppCompatActivity() {
                 languages.map { it.first }
             )
         }
-        card1.addView(spinnerLang)
-
-        card1.addView(sectionLabel("3. 구어체 번역 모델"))
         spinnerModel = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
@@ -132,63 +230,132 @@ class MainActivity : AppCompatActivity() {
                 models
             )
         }
+        card1.addView(spinnerLang)
         card1.addView(spinnerModel)
         root.addView(card1)
 
-        // Card 2: Audio & Overlay Appearance
+        // Card 2: Overlay Appearance (Size, Opacity, Text Color, Orig Color)
         val card2 = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg()
-            setPadding(36, 32, 36, 32)
+            setPadding(32, 26, 32, 26)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 28 }
+            ).apply { topMargin = 24 }
         }
+        card2.addView(sectionLabel("3. 자막 창 디자인 (크기 · 배경 투명도 · 글씨 색)"))
+
         cbInternalAudio = CheckBox(this).apply {
-            text = "휴대폰 내부 앱 소리 직접 캡처 (유튜브·SOOP·트위치 / 해제 시 마이크)"
+            text = "휴대폰 내부 앱 소리 직접 캡처 (해제 시 마이크)"
             isChecked = true
             setTextColor(Color.WHITE)
         }
         cbShowOrig = CheckBox(this).apply {
-            text = "외국어 원문 자막도 함께 표시"
+            text = "외국어 원문 자막 함께 표시"
             isChecked = true
             setTextColor(Color.WHITE)
+            setOnCheckedChangeListener { _, _ -> updatePreview() }
         }
         card2.addView(cbInternalAudio)
         card2.addView(cbShowOrig)
 
-        val savedFont = prefs.getInt("fontSize", 20)
         tvFontSizeVal = TextView(this).apply {
-            text = "자막 글자 크기: ${savedFont}sp"
-            textSize = 13f
+            textSize = 12.5f
             setTextColor(Color.rgb(203, 213, 225))
-            setPadding(0, 18, 0, 8)
+            setPadding(0, 16, 0, 4)
         }
         seekFontSize = SeekBar(this).apply {
-            max = 16
-            progress = (savedFont - 14).coerceIn(0, 16)
+            max = 18 // 14sp ~ 32sp
+            progress = (savedFont - 14).coerceIn(0, 18)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    tvFontSizeVal.text = "자막 글자 크기: ${14 + p}sp"
-                }
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) = updatePreview()
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
         card2.addView(tvFontSizeVal)
         card2.addView(seekFontSize)
+
+        tvBgOpacityVal = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(Color.rgb(203, 213, 225))
+            setPadding(0, 16, 0, 4)
+        }
+        seekBgOpacity = SeekBar(this).apply {
+            max = 95 // 0% ~ 95%
+            progress = savedOpacity.coerceIn(0, 95)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) = updatePreview()
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        card2.addView(tvBgOpacityVal)
+        card2.addView(seekBgOpacity)
+
+        val lblKoColor = TextView(this).apply {
+            text = "한국어 자막 글씨 색"
+            textSize = 12.5f
+            setTextColor(Color.rgb(203, 213, 225))
+            setPadding(0, 18, 0, 8)
+        }
+        card2.addView(lblKoColor)
+        val koColorRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        textColorPalette.forEach { (name, col) ->
+            val btn = Button(this).apply {
+                text = name
+                textSize = 11f
+                setTextColor(Color.rgb(15, 23, 42))
+                setBackgroundColor(col)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(4, 0, 4, 0)
+                }
+                setOnClickListener {
+                    selectedTextColor = col
+                    updatePreview()
+                }
+            }
+            koColorRow.addView(btn)
+        }
+        card2.addView(koColorRow)
+
+        val lblOrigColor = TextView(this).apply {
+            text = "원문 자막 글씨 색"
+            textSize = 12.5f
+            setTextColor(Color.rgb(203, 213, 225))
+            setPadding(0, 16, 0, 8)
+        }
+        card2.addView(lblOrigColor)
+        val origColorRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        origColorPalette.forEach { (name, col) ->
+            val btn = Button(this).apply {
+                text = name
+                textSize = 11f
+                setTextColor(Color.rgb(15, 23, 42))
+                setBackgroundColor(col)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins(4, 0, 4, 0)
+                }
+                setOnClickListener {
+                    selectedOrigColor = col
+                    updatePreview()
+                }
+            }
+            origColorRow.addView(btn)
+        }
+        card2.addView(origColorRow)
         root.addView(card2)
 
         // Card 3: Prompt Presets
         val card3 = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg()
-            setPadding(36, 32, 36, 32)
+            setPadding(32, 26, 32, 26)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 28 }
+            ).apply { topMargin = 24 }
         }
         card3.addView(sectionLabel("4. 한국어 구어체 말투 프리셋"))
         val presetRow = LinearLayout(this).apply {
@@ -217,7 +384,7 @@ class MainActivity : AppCompatActivity() {
         card3.addView(etPrompt)
         root.addView(card3)
 
-        // Action Buttons
+        // Start / Stop Buttons
         val btnStart = Button(this).apply {
             text = "반투명 자막 오버레이 시작"
             textSize = 16f
@@ -227,8 +394,8 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 36 }
-            setPadding(0, 32, 0, 32)
+            ).apply { topMargin = 32 }
+            setPadding(0, 30, 0, 30)
             setOnClickListener { checkPermissionsAndStart() }
         }
         val btnStop = Button(this).apply {
@@ -236,7 +403,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 16 }
+            ).apply { topMargin = 14 }
             setOnClickListener {
                 startService(Intent(this@MainActivity, SubtitleOverlayService::class.java).apply {
                     action = SubtitleOverlayService.ACTION_STOP
@@ -248,28 +415,35 @@ class MainActivity : AppCompatActivity() {
 
         scroll.addView(root)
         setContentView(scroll)
+        updatePreview()
     }
 
     private fun sectionLabel(txt: String) = TextView(this).apply {
         text = txt
-        textSize = 14f
+        textSize = 13.5f
         setTypeface(typeface, Typeface.BOLD)
         setTextColor(Color.rgb(52, 211, 153))
-        setPadding(0, 16, 0, 8)
+        setPadding(0, 14, 0, 8)
     }
 
     private fun checkPermissionsAndStart() {
-        val key = etApiKey.text.toString().trim()
-        if (key.isEmpty()) {
-            Toast.makeText(this, "먼저 Gemini API 키를 입력해 주세요.", Toast.LENGTH_SHORT).show()
+        val rawKeys = etApiKeys.text.toString()
+        val keys = parseKeys(rawKeys)
+        tvKeyCount.text = "줄바꿈으로 여러 개 입력 가능 · 현재 ${keys.size}개 입력됨"
+        if (keys.isEmpty()) {
+            Toast.makeText(this, "먼저 Gemini API 키를 1개 이상 입력해 주세요.", Toast.LENGTH_SHORT).show()
             return
         }
 
         val chosenFont = 14 + seekFontSize.progress
+        val chosenOpacity = seekBgOpacity.progress
         getSharedPreferences("hanmadi_prefs", Context.MODE_PRIVATE).edit()
-            .putString("apiKey", key)
+            .putString("apiKeys", rawKeys)
             .putString("prompt", etPrompt.text.toString())
             .putInt("fontSize", chosenFont)
+            .putInt("bgOpacityPct", chosenOpacity)
+            .putInt("textColor", selectedTextColor)
+            .putInt("origColor", selectedOrigColor)
             .apply()
 
         if (!Settings.canDrawOverlays(this)) {
@@ -292,22 +466,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchSubtitleService(resultCode: Int, resultData: Intent?) {
+        val keys = parseKeys(etApiKeys.text.toString())
         val selectedPair = languages[spinnerLang.selectedItemPosition]
         val langLabel = selectedPair.first.substringBefore(" ")
-        val chosenFont = (14 + seekFontSize.progress).toFloat()
         val serviceIntent = Intent(this, SubtitleOverlayService::class.java).apply {
-            putExtra("apiKey", etApiKey.text.toString().trim())
+            putStringArrayListExtra("apiKeys", keys)
             putExtra("langCode", selectedPair.second)
             putExtra("langName", langLabel)
             putExtra("model", models[spinnerModel.selectedItemPosition])
             putExtra("systemPrompt", etPrompt.text.toString())
-            putExtra("fontSize", chosenFont)
+            putExtra("fontSize", (14 + seekFontSize.progress).toFloat())
+            putExtra("bgOpacityPct", seekBgOpacity.progress)
+            putExtra("textColor", selectedTextColor)
+            putExtra("origColor", selectedOrigColor)
             putExtra("showOrig", cbShowOrig.isChecked)
             putExtra("resultCode", resultCode)
             if (resultData != null) putExtra("resultData", resultData)
         }
         ContextCompat.startForegroundService(this, serviceIntent)
-        Toast.makeText(this, "자막 오버레이 시작! 이제 유튜브·SOOP 등 영상을 재생하세요.", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "자막 시작! (API 키 ${keys.size}개 자동 전환 대기)", Toast.LENGTH_LONG).show()
         moveTaskToBack(true)
     }
 }

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.*
 import android.media.projection.MediaProjection
@@ -23,6 +24,7 @@ class SubtitleOverlayService : Service() {
 
     private var windowManager: WindowManager? = null
     private var overlayView: View? = null
+    private var tvBadge: TextView? = null
     private var tvOrig: TextView? = null
     private var tvKo: TextView? = null
     private var mediaProjection: MediaProjection? = null
@@ -42,16 +44,21 @@ class SubtitleOverlayService : Service() {
             return START_NOT_STICKY
         }
 
-        val resultCodeCheck = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
-        startForegroundWithNotification(useMediaProjection = (resultCodeCheck == Activity.RESULT_OK))
-        val apiKey = intent?.getStringExtra("apiKey").orEmpty()
+        val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
+        startForegroundWithNotification(useMediaProjection = (resultCode == Activity.RESULT_OK))
+
+        val apiKeysRaw = intent?.getStringArrayListExtra("apiKeys") ?: arrayListOf()
+        val apiKeys = apiKeysRaw.map { it.trim() }.filter { it.isNotEmpty() }
         val langCode = intent?.getStringExtra("langCode") ?: "en-US"
         val langName = intent?.getStringExtra("langName") ?: "영어"
         val model = intent?.getStringExtra("model") ?: "gemini-3.8-flash"
         val systemPrompt = intent?.getStringExtra("systemPrompt").orEmpty()
         val fontSize = intent?.getFloatExtra("fontSize", 20f) ?: 20f
+        val bgOpacityPct = intent?.getIntExtra("bgOpacityPct", 78) ?: 78
+        val textColor = intent?.getIntExtra("textColor", Color.WHITE) ?: Color.WHITE
+        val origColor = intent?.getIntExtra("origColor", Color.rgb(103, 232, 249)) ?: Color.rgb(103, 232, 249)
         val showOrig = intent?.getBooleanExtra("showOrig", true) ?: true
-        val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
+
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent?.getParcelableExtra("resultData", Intent::class.java)
         } else {
@@ -59,10 +66,10 @@ class SubtitleOverlayService : Service() {
             intent?.getParcelableExtra("resultData")
         }
 
-        createDraggableOverlay(fontSize, showOrig)
+        createDraggableOverlay(fontSize, bgOpacityPct, textColor, origColor, showOrig, apiKeys.size)
 
         pipeline = GeminiLivePipeline(
-            apiKey = apiKey,
+            apiKeys = apiKeys,
             sourceLangCode = langCode,
             sourceLangName = langName,
             translationModel = model,
@@ -75,7 +82,7 @@ class SubtitleOverlayService : Service() {
             },
             onStatusChange = { status ->
                 mainHandler.post {
-                    if (tvKo?.text.isNullOrBlank()) tvKo?.text = status
+                    tvBadge?.text = "한마디 · $status"
                 }
             }
         ).also { it.start() }
@@ -84,18 +91,33 @@ class SubtitleOverlayService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun createDraggableOverlay(fontSizeSp: Float, showOrig: Boolean) {
-        if (overlayView != null) return
+    private fun createDraggableOverlay(
+        fontSizeSp: Float,
+        bgOpacityPct: Int,
+        textColor: Int,
+        origColor: Int,
+        showOrig: Boolean,
+        keyCount: Int
+    ) {
+        if (overlayView != null) {
+            try { windowManager?.removeView(overlayView) } catch (_: Exception) {}
+            overlayView = null
+        }
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        val bgAlpha = ((bgOpacityPct.coerceIn(0, 95) / 100f) * 255).toInt()
+        val borderAlpha = if (bgAlpha == 0) 0 else 110
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(36, 24, 36, 28)
+            setPadding(34, 20, 34, 24)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = 36f
-                setColor(Color.argb(205, 10, 14, 26))
-                setStroke(2, Color.argb(110, 52, 211, 153))
+                cornerRadius = 34f
+                setColor(Color.argb(bgAlpha, 10, 14, 26))
+                if (borderAlpha > 0) {
+                    setStroke(2, Color.argb(borderAlpha, 52, 211, 153))
+                }
             }
         }
 
@@ -104,10 +126,11 @@ class SubtitleOverlayService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val badge = TextView(this).apply {
-            text = "한마디 구어체 자막 (드래그하여 위치 이동)"
+        tvBadge = TextView(this).apply {
+            text = "한마디 · 키 1/${keyCount.coerceAtLeast(1)} (드래그 이동)"
             textSize = 11f
             setTextColor(Color.rgb(52, 211, 153))
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
@@ -115,27 +138,30 @@ class SubtitleOverlayService : Service() {
             text = " ✕ 닫기 "
             textSize = 12f
             setTextColor(Color.rgb(248, 113, 113))
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
             setOnClickListener { stopSelf() }
         }
 
-        headerRow.addView(badge)
+        headerRow.addView(tvBadge)
         headerRow.addView(closeBtn)
         container.addView(headerRow)
 
         tvOrig = TextView(this).apply {
             text = "음성 대기 중..."
-            textSize = 13f
-            setTextColor(Color.rgb(103, 232, 249))
+            textSize = (fontSizeSp * 0.65f).coerceAtLeast(11f)
+            setTextColor(origColor)
+            setShadowLayer(5f, 0f, 2f, Color.BLACK)
             visibility = if (showOrig) View.VISIBLE else View.GONE
-            setPadding(0, 8, 0, 4)
+            setPadding(0, 6, 0, 4)
         }
         container.addView(tvOrig)
 
         tvKo = TextView(this).apply {
             text = "영상을 재생하면 한국어 구어체 자막이 표시됩니다."
             textSize = fontSizeSp
-            setTextColor(Color.WHITE)
-            setShadowLayer(6f, 0f, 2f, Color.BLACK)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(textColor)
+            setShadowLayer(7f, 0f, 2f, Color.BLACK)
         }
         container.addView(tvKo)
 

@@ -9,9 +9,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class GeminiLivePipeline(
-    private val apiKey: String,
+    private val apiKeys: List<String>,
     private val sourceLangCode: String,
     private val sourceLangName: String,
     private val translationModel: String,
@@ -31,6 +32,7 @@ class GeminiLivePipeline(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val history = ArrayDeque<Pair<String, String>>(3)
+    private val keyIndex = AtomicInteger(0)
 
     @Volatile
     private var ws: WebSocket? = null
@@ -41,6 +43,24 @@ class GeminiLivePipeline(
     @Volatile
     private var running = false
 
+    private fun currentKey(): String {
+        if (apiKeys.isEmpty()) return ""
+        return apiKeys[keyIndex.get() % apiKeys.size]
+    }
+
+    private fun currentKeyLabel(): String {
+        if (apiKeys.size <= 1) return "키 1/1"
+        return "키 ${(keyIndex.get() % apiKeys.size) + 1}/${apiKeys.size}"
+    }
+
+    private fun rotateKey(reason: String): Boolean {
+        if (apiKeys.size <= 1) return false
+        val next = (keyIndex.incrementAndGet()) % apiKeys.size
+        keyIndex.set(next)
+        onStatusChange("$reason -> ${currentKeyLabel()} 자동 전환")
+        return true
+    }
+
     fun start() {
         running = true
         connectWebSocket()
@@ -48,13 +68,18 @@ class GeminiLivePipeline(
 
     private fun connectWebSocket() {
         if (!running) return
+        val key = currentKey()
+        if (key.isBlank()) {
+            onStatusChange("API 키가 비어 있습니다")
+            return
+        }
         setupComplete = false
-        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
+        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$key"
         val request = Request.Builder().url(url).build()
 
         ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                onStatusChange("$sourceLangName 실시간 음성 연결됨")
+                onStatusChange("$sourceLangName 연결됨 (${currentKeyLabel()})")
                 val setupJson = JSONObject().apply {
                     put("setup", JSONObject().apply {
                         put("model", "models/gemini-3.5-transcribe-live")
@@ -79,6 +104,10 @@ class GeminiLivePipeline(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (running) {
+                    val lower = reason.lowercase()
+                    if (lower.contains("quota") || lower.contains("limit") || lower.contains("429") || code == 1011) {
+                        rotateKey("음성 한도 도달")
+                    }
                     scope.launch {
                         delay(800)
                         connectWebSocket()
@@ -87,7 +116,12 @@ class GeminiLivePipeline(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                onStatusChange("재연결 중: ${t.localizedMessage ?: "네트워크 확인"}")
+                val code = response?.code ?: 0
+                if (code == 429 || code == 403 || code == 400) {
+                    rotateKey("음성 키 오류($code)")
+                } else {
+                    onStatusChange("재연결 중 (${currentKeyLabel()})")
+                }
                 if (running) {
                     scope.launch {
                         delay(1500)
@@ -114,7 +148,7 @@ class GeminiLivePipeline(
             val finalized = sc.optJSONObject("inputTranscription")?.optString("text", "")?.trim().orEmpty()
             if (finalized.isNotEmpty()) {
                 scope.launch {
-                    val ko = translateToColloquialKorean(finalized)
+                    val ko = translateWithAutoFailover(finalized)
                     synchronized(history) {
                         if (history.size >= 3) history.removeFirst()
                         history.addLast(finalized to ko)
@@ -141,44 +175,63 @@ class GeminiLivePipeline(
         socket.send(frame.toString())
     }
 
-    private fun translateToColloquialKorean(sourceText: String): String {
-        val ctxText = synchronized(history) {
-            if (history.isEmpty()) "(이전 문맥 없음)"
-            else history.joinToString("\n") { "- ${it.first} -> ${it.second}" }
-        }
-        val userContent = "[출발 언어]: $sourceLangName\n[이전 문맥(참고용, 재번역 금지)]:\n$ctxText\n\n[현재 대사]:\n$sourceText"
+    private fun translateWithAutoFailover(sourceText: String): String {
+        val maxAttempts = apiKeys.size.coerceAtLeast(1)
+        var lastError = "연결 확인 필요"
 
-        val reqJson = JSONObject().apply {
-            put("model", translationModel)
-            put("reasoning_effort", "low")
-            put("messages", JSONArray().apply {
-                put(JSONObject().put("role", "system").put("content", systemPrompt))
-                put(JSONObject().put("role", "user").put("content", userContent))
-            })
-        }
-
-        val req = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
-            .addHeader("Authorization", "Bearer $apiKey")
-            .addHeader("Content-Type", "application/json")
-            .post(reqJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
-        return try {
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return "번역 오류 (${resp.code})"
-                val bodyStr = resp.body?.string().orEmpty()
-                val json = JSONObject(bodyStr)
-                json.getJSONArray("choices")
-                    .getJSONObject(0)
-                    .getJSONObject("message")
-                    .getString("content")
-                    .trim()
-                    .trim('"', '\'')
+        for (attempt in 0 until maxAttempts) {
+            val key = currentKey()
+            val ctxText = synchronized(history) {
+                if (history.isEmpty()) "(이전 문맥 없음)"
+                else history.joinToString("\n") { "- ${it.first} -> ${it.second}" }
             }
-        } catch (e: Exception) {
-            "연결 확인 필요"
+            val userContent = "[출발 언어]: $sourceLangName\n[이전 문맥(참고용, 재번역 금지)]:\n$ctxText\n\n[현재 대사]:\n$sourceText"
+
+            val reqJson = JSONObject().apply {
+                put("model", translationModel)
+                put("reasoning_effort", "low")
+                put("messages", JSONArray().apply {
+                    put(JSONObject().put("role", "system").put("content", systemPrompt))
+                    put(JSONObject().put("role", "user").put("content", userContent))
+                })
+            }
+
+            val req = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+                .addHeader("Authorization", "Bearer $key")
+                .addHeader("Content-Type", "application/json")
+                .post(reqJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            try {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val bodyStr = resp.body?.string().orEmpty()
+                        val json = JSONObject(bodyStr)
+                        return json.getJSONArray("choices")
+                            .getJSONObject(0)
+                            .getJSONObject("message")
+                            .getString("content")
+                            .trim()
+                            .trim('"', '\'')
+                    }
+                    val code = resp.code
+                    lastError = "번역 오류 ($code)"
+                    if ((code == 429 || code == 403 || code == 401) && attempt < maxAttempts - 1) {
+                        rotateKey("한도 초과($code)")
+                        continue
+                    }
+                    return lastError
+                }
+            } catch (_: Exception) {
+                lastError = "네트워크 확인 필요"
+                if (attempt < maxAttempts - 1) {
+                    rotateKey("연결 실패")
+                    continue
+                }
+            }
         }
+        return lastError
     }
 
     fun stop() {
