@@ -144,15 +144,9 @@ class GeminiLivePipeline(
     private fun translateToColloquialKorean(sourceText: String): String {
         val ctxText = synchronized(history) {
             if (history.isEmpty()) "(이전 문맥 없음)"
-            else history.joinToString("
-") { "- ${it.first} -> ${it.second}" }
+            else history.joinToString("\n") { "- ${it.first} -> ${it.second}" }
         }
-        val userContent = "[출발 언어]: $sourceLangName
-[이전 문맥(참고용, 재번역 금지)]:
-$ctxText
-
-[현재 대사]:
-$sourceText"
+        val userContent = "[출발 언어]: $sourceLangName\n[이전 문맥(참고용, 재번역 금지)]:\n$ctxText\n\n[현재 대사]:\n$sourceText"
 
         val reqJson = JSONObject().apply {
             put("model", translationModel)
@@ -180,7 +174,7 @@ $sourceText"
                     .getJSONObject("message")
                     .getString("content")
                     .trim()
-                    .trim('"', ''')
+                    .trim('"', '\'')
             }
         } catch (e: Exception) {
             "연결 확인 필요"
