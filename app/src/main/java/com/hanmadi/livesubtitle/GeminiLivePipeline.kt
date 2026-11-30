@@ -204,6 +204,7 @@ class GeminiLivePipeline(
                 .build()
 
             try {
+                var shouldRetry = false
                 httpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val bodyStr = resp.body?.string().orEmpty()
@@ -219,15 +220,16 @@ class GeminiLivePipeline(
                     lastError = "번역 오류 ($code)"
                     if ((code == 429 || code == 403 || code == 401) && attempt < maxAttempts - 1) {
                         rotateKey("한도 초과($code)")
-                        continue
+                        shouldRetry = true
                     }
-                    return lastError
                 }
+                if (!shouldRetry) return lastError
             } catch (_: Exception) {
                 lastError = "네트워크 확인 필요"
                 if (attempt < maxAttempts - 1) {
                     rotateKey("연결 실패")
-                    continue
+                } else {
+                    return lastError
                 }
             }
         }
