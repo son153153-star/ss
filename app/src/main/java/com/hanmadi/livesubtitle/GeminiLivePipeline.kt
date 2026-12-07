@@ -34,6 +34,13 @@ class GeminiLivePipeline(
     private val history = ArrayDeque<Pair<String, String>>(3)
     private val keyIndex = AtomicInteger(0)
 
+    private val fallbackModels: List<String> = listOf(
+        translationModel,
+        "gemini-4-hydrogen",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite"
+    ).distinct()
+
     @Volatile
     private var ws: WebSocket? = null
 
@@ -57,7 +64,7 @@ class GeminiLivePipeline(
         if (apiKeys.size <= 1) return false
         val next = (keyIndex.incrementAndGet()) % apiKeys.size
         keyIndex.set(next)
-        onStatusChange("$reason -> ${currentKeyLabel()} 자동 전환")
+        onStatusChange("$reason -> ${currentKeyLabel()} 전환")
         return true
     }
 
@@ -176,58 +183,87 @@ class GeminiLivePipeline(
     }
 
     private fun translateWithAutoFailover(sourceText: String): String {
-        val maxAttempts = apiKeys.size.coerceAtLeast(1)
+        val maxKeyAttempts = apiKeys.size.coerceAtLeast(1)
         var lastError = "연결 확인 필요"
 
-        for (attempt in 0 until maxAttempts) {
-            val key = currentKey()
-            val ctxText = synchronized(history) {
-                if (history.isEmpty()) "(이전 문맥 없음)"
-                else history.joinToString("\n") { "- ${it.first} -> ${it.second}" }
-            }
-            val userContent = "[출발 언어]: $sourceLangName\n[이전 문맥(참고용, 재번역 금지)]:\n$ctxText\n\n[현재 대사]:\n$sourceText"
+        for (modelIdx in fallbackModels.indices) {
+            val activeModel = fallbackModels[modelIdx]
+            var keyTry = 0
 
-            val reqJson = JSONObject().apply {
-                put("model", translationModel)
-                put("reasoning_effort", "low")
-                put("messages", JSONArray().apply {
-                    put(JSONObject().put("role", "system").put("content", systemPrompt))
-                    put(JSONObject().put("role", "user").put("content", userContent))
-                })
-            }
+            while (keyTry < maxKeyAttempts) {
+                val key = currentKey()
+                val ctxText = synchronized(history) {
+                    if (history.isEmpty()) "(이전 문맥 없음)"
+                    else history.joinToString("\n") { "- ${it.first} -> ${it.second}" }
+                }
+                val userContent = "[출발 언어]: $sourceLangName\n[이전 문맥(참고용, 재번역 금지)]:\n$ctxText\n\n[현재 대사]:\n$sourceText"
 
-            val req = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
-                .addHeader("Authorization", "Bearer $key")
-                .addHeader("Content-Type", "application/json")
-                .post(reqJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
+                val reqJson = JSONObject().apply {
+                    put("model", activeModel)
+                    put("reasoning_effort", "low")
+                    put("messages", JSONArray().apply {
+                        put(JSONObject().put("role", "system").put("content", systemPrompt))
+                        put(JSONObject().put("role", "user").put("content", userContent))
+                    })
+                }
 
-            try {
-                var shouldRetry = false
-                httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val bodyStr = resp.body?.string().orEmpty()
-                        val json = JSONObject(bodyStr)
-                        return json.getJSONArray("choices")
-                            .getJSONObject(0)
-                            .getJSONObject("message")
-                            .getString("content")
-                            .trim()
-                            .trim('"', '\'')
+                val req = Request.Builder()
+                    .url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+                    .addHeader("Authorization", "Bearer $key")
+                    .addHeader("Content-Type", "application/json")
+                    .post(reqJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                var action = "RETURN"
+                var translatedResult = ""
+
+                try {
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val bodyStr = resp.body?.string().orEmpty()
+                            val json = JSONObject(bodyStr)
+                            translatedResult = json.getJSONArray("choices")
+                                .getJSONObject(0)
+                                .getJSONObject("message")
+                                .getString("content")
+                                .trim()
+                                .trim('"', '\'')
+                            action = "SUCCESS"
+                        } else {
+                            val code = resp.code
+                            lastError = "번역 오류 ($code)"
+                            if (code == 503 || code == 500 || code == 502 || code == 504) {
+                                action = "NEXT_MODEL"
+                            } else if ((code == 429 || code == 403 || code == 401) && keyTry < maxKeyAttempts - 1) {
+                                rotateKey("한도 초과($code)")
+                                action = "NEXT_KEY"
+                            }
+                        }
                     }
-                    val code = resp.code
-                    lastError = "번역 오류 ($code)"
-                    if ((code == 429 || code == 403 || code == 401) && attempt < maxAttempts - 1) {
-                        rotateKey("한도 초과($code)")
-                        shouldRetry = true
+                } catch (_: Exception) {
+                    lastError = "네트워크 확인 필요"
+                    if (keyTry < maxKeyAttempts - 1) {
+                        rotateKey("연결 실패")
+                        action = "NEXT_KEY"
+                    } else {
+                        action = "NEXT_MODEL"
                     }
                 }
-                if (!shouldRetry) return lastError
-            } catch (_: Exception) {
-                lastError = "네트워크 확인 필요"
-                if (attempt < maxAttempts - 1) {
-                    rotateKey("연결 실패")
+
+                if (action == "SUCCESS") {
+                    if (modelIdx > 0) {
+                        onStatusChange("자동 우회: $activeModel (${currentKeyLabel()})")
+                    }
+                    return translatedResult
+                } else if (action == "NEXT_KEY") {
+                    keyTry++
+                } else if (action == "NEXT_MODEL") {
+                    if (modelIdx < fallbackModels.size - 1) {
+                        val nextModel = fallbackModels[modelIdx + 1]
+                        onStatusChange("서버 혼잡(503) -> $nextModel 우회")
+                        try { Thread.sleep(300) } catch (_: Exception) {}
+                    }
+                    keyTry = maxKeyAttempts
                 } else {
                     return lastError
                 }
