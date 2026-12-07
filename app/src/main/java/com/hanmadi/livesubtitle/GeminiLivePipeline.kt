@@ -124,7 +124,7 @@ class GeminiLivePipeline(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val code = response?.code ?: 0
-                if (code == 429 || code == 403 || code == 400) {
+                if (code == 429 || code == 403 || code == 401 || code == 400) {
                     rotateKey("음성 키 오류($code)")
                 } else {
                     onStatusChange("재연결 중 (${currentKeyLabel()})")
@@ -182,6 +182,16 @@ class GeminiLivePipeline(
         socket.send(frame.toString())
     }
 
+    private fun extractErrorReason(bodyStr: String): String {
+        return try {
+            val errObj = JSONObject(bodyStr).optJSONObject("error")
+            val msg = errObj?.optString("message", "")?.trim().orEmpty()
+            if (msg.length > 42) msg.substring(0, 42) + "..." else msg
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun translateWithAutoFailover(sourceText: String): String {
         val maxKeyAttempts = apiKeys.size.coerceAtLeast(1)
         var lastError = "연결 확인 필요"
@@ -199,17 +209,23 @@ class GeminiLivePipeline(
                 val userContent = "[출발 언어]: $sourceLangName\n[이전 문맥(참고용, 재번역 금지)]:\n$ctxText\n\n[현재 대사]:\n$sourceText"
 
                 val reqJson = JSONObject().apply {
-                    put("model", activeModel)
-                    put("reasoning_effort", "low")
-                    put("messages", JSONArray().apply {
-                        put(JSONObject().put("role", "system").put("content", systemPrompt))
-                        put(JSONObject().put("role", "user").put("content", userContent))
+                    put("systemInstruction", JSONObject().apply {
+                        put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+                    })
+                    put("contents", JSONArray().put(JSONObject().apply {
+                        put("role", "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", userContent)))
+                    }))
+                    put("generationConfig", JSONObject().apply {
+                        put("thinkingConfig", JSONObject().apply {
+                            put("thinkingLevel", "LOW")
+                        })
                     })
                 }
 
                 val req = Request.Builder()
-                    .url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
-                    .addHeader("Authorization", "Bearer $key")
+                    .url("https://generativelanguage.googleapis.com/v1beta/models/$activeModel:generateContent")
+                    .addHeader("x-goog-api-key", key)
                     .addHeader("Content-Type", "application/json")
                     .post(reqJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
@@ -219,23 +235,35 @@ class GeminiLivePipeline(
 
                 try {
                     httpClient.newCall(req).execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
                         if (resp.isSuccessful) {
-                            val bodyStr = resp.body?.string().orEmpty()
                             val json = JSONObject(bodyStr)
-                            translatedResult = json.getJSONArray("choices")
+                            val parts = json.getJSONArray("candidates")
                                 .getJSONObject(0)
-                                .getJSONObject("message")
-                                .getString("content")
-                                .trim()
-                                .trim('"', '\'')
-                            action = "SUCCESS"
+                                .getJSONObject("content")
+                                .getJSONArray("parts")
+                            val sb = StringBuilder()
+                            for (i in 0 until parts.length()) {
+                                val p = parts.getJSONObject(i)
+                                if (!p.optBoolean("thought", false)) {
+                                    sb.append(p.optString("text", ""))
+                                }
+                            }
+                            translatedResult = sb.toString().trim().trim('"', '\'')
+                            if (translatedResult.isNotEmpty()) {
+                                action = "SUCCESS"
+                            } else {
+                                lastError = "빈 응답"
+                                action = "NEXT_MODEL"
+                            }
                         } else {
                             val code = resp.code
-                            lastError = "번역 오류 ($code)"
+                            val detail = extractErrorReason(bodyStr)
+                            lastError = if (detail.isNotEmpty()) "오류($code): $detail" else "번역 오류 ($code)"
                             if (code == 503 || code == 500 || code == 502 || code == 504) {
                                 action = "NEXT_MODEL"
-                            } else if ((code == 429 || code == 403 || code == 401) && keyTry < maxKeyAttempts - 1) {
-                                rotateKey("한도 초과($code)")
+                            } else if ((code == 429 || code == 403 || code == 401 || code == 400) && keyTry < maxKeyAttempts - 1) {
+                                rotateKey("키 오류($code)")
                                 action = "NEXT_KEY"
                             }
                         }
@@ -260,7 +288,7 @@ class GeminiLivePipeline(
                 } else if (action == "NEXT_MODEL") {
                     if (modelIdx < fallbackModels.size - 1) {
                         val nextModel = fallbackModels[modelIdx + 1]
-                        onStatusChange("서버 혼잡(503) -> $nextModel 우회")
+                        onStatusChange("서버 혼잡 -> $nextModel 우회")
                         try { Thread.sleep(300) } catch (_: Exception) {}
                     }
                     keyTry = maxKeyAttempts
