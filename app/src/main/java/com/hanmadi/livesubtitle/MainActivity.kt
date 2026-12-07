@@ -50,7 +50,7 @@ class MainActivity : AppCompatActivity() {
         "베트남어 (vi-VN)" to "vi-VN"
     )
 
-    private val models = listOf("gemini-3.8-flash", "gemini-3.5-flash-lite")
+    private val models = listOf("gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
 
     private val textColorPalette = listOf(
         "흰색" to Color.WHITE,
